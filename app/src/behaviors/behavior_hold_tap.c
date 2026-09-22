@@ -93,6 +93,53 @@ struct active_hold_tap {
     int32_t position_of_first_other_key_pressed;
 };
 
+/* DYA hold-tap runtime hook (Phase2a). weak 既定 = 素の DT 動作。
+ * strong 実装 (dya_ht_resolve) は zmk-feature-holdtap-config が提供する。
+ * Kconfig=n では下記全て無効。 */
+#if defined(CONFIG_ZMK_HOLDTAP_RUNTIME)
+__weak bool dya_ht_resolve(const struct device *dev, int32_t *tapping, int32_t *quick,
+                           int32_t *flavor, int32_t *idle) {
+    ARG_UNUSED(dev);
+    ARG_UNUSED(tapping);
+    ARG_UNUSED(quick);
+    ARG_UNUSED(flavor);
+    ARG_UNUSED(idle);
+    return false;
+}
+
+/* per-node effective領域。configはプレーン構造体のためシャローコピーで足りる
+ * (positionsポインタはDT静的配列をそのまま参照。Phase2aではpositions不変)。
+ * undecidedは単一しか存在できないため、ノード毎1面で足りる。
+ * 同一ノードの同時2押しは後勝ち (tak式と同一の取捨選択)。 */
+static struct behavior_hold_tap_config dya_ht_eff[2];
+
+static const struct behavior_hold_tap_config *
+dya_ht_effective(const struct behavior_hold_tap_config *cfg, const struct device *dev) {
+    int idx = -1;
+    if (dev == DEVICE_DT_GET(DT_NODELABEL(mt))) {
+        idx = 0;
+    } else if (dev == DEVICE_DT_GET(DT_NODELABEL(lt))) {
+        idx = 1;
+    }
+    if (idx < 0) {
+        return cfg; /* mt/lt 以外の hold-tap (例: mg_ht、lt_to_layer_0) は DT のまま */
+    }
+    int32_t t = 0, q = 0, f = 0, i = 0;
+    if (!dya_ht_resolve(dev, &t, &q, &f, &i)) {
+        return cfg;
+    }
+    if (f < 0 || f > 3) {
+        return cfg; /* fail-closed。flavor範囲0-3外はDTにfallback */
+    }
+    dya_ht_eff[idx] = *cfg;
+    dya_ht_eff[idx].tapping_term_ms = t;
+    dya_ht_eff[idx].quick_tap_ms = q;
+    dya_ht_eff[idx].flavor = (enum flavor)f;
+    dya_ht_eff[idx].require_prior_idle_ms = i;
+    return &dya_ht_eff[idx];
+}
+#endif
+
 // The undecided hold tap is the hold tap that needs to be decided before
 // other keypress events can be released. While the undecided_hold_tap is
 // not NULL, most events are captured in captured_events.
@@ -616,6 +663,12 @@ static int on_hold_tap_binding_pressed(struct zmk_behavior_binding *binding,
         return ZMK_BEHAVIOR_OPAQUE;
     }
 
+    /* DYA Phase2a: undecidedガード後・store直前で per-press effective値を static領域にラッチ。
+     * 以降は hold_tap->config (ラッチ済みポインタ) 経由でのみ参照する。 */
+#if defined(CONFIG_ZMK_HOLDTAP_RUNTIME)
+    cfg = dya_ht_effective(cfg, dev);
+#endif
+
     struct active_hold_tap *hold_tap =
         store_hold_tap(&event, binding->param1, binding->param2, cfg);
 
@@ -636,7 +689,8 @@ static int on_hold_tap_binding_pressed(struct zmk_behavior_binding *binding,
 
     // if this behavior was queued we have to adjust the timer to only
     // wait for the remaining time.
-    int32_t tapping_term_ms_left = (hold_tap->timestamp + cfg->tapping_term_ms) - k_uptime_get();
+    int32_t tapping_term_ms_left =
+        (hold_tap->timestamp + hold_tap->config->tapping_term_ms) - k_uptime_get();
     k_work_schedule(&hold_tap->work, K_MSEC(tapping_term_ms_left));
 
     return ZMK_BEHAVIOR_OPAQUE;
